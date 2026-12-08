@@ -2,6 +2,7 @@ import sys
 sys.path.append("./mmpose") # utilities in child directory
 import cv2 
 import numpy as np 
+import pandas as pd
 import os 
 import glob 
 import pickle
@@ -23,6 +24,7 @@ import copy
 from utilsCameraPy3 import Camera, nview_linear_triangulations
 from utils import getOpenPoseMarkerNames, getOpenPoseFaceMarkers
 from utils import numpy2TRC, rewriteVideos, delete_multiple_element,loadCameraParameters
+from utils import makeRequestWithRetry
 from utilsAPI import getAPIURL
 
 from utilsAuth import getToken
@@ -197,8 +199,9 @@ def computeAverageIntrinsics(session_path,trialIDs,CheckerBoardParams,nImages=25
     camModels = []
     
     for trial_id in trialIDs:
-        resp = requests.get(API_URL + "trials/{}/".format(trial_id),
-                         headers = {"Authorization": "Token {}".format(API_TOKEN)})
+        resp = makeRequestWithRetry('GET',
+                                    API_URL + "trials/{}/".format(trial_id),
+                                    headers = {"Authorization": "Token {}".format(API_TOKEN)})
         trial = resp.json()
         camModels.append(trial['videos'][0]['parameters']['model'])
         trial_name = trial['name']
@@ -780,7 +783,8 @@ def synchronizeVideos(CameraDirectories, trialRelativePath, pathPoseDetector,
                       filtFreqs={'gait':12,'default':30},
                       imageBasedTracker=False, cams2Use=['all'],
                       poseDetector='OpenPose', trialName=None, bbox_thr=0.8,
-                      resolutionPoseDetection='default'):
+                      resolutionPoseDetection='default', 
+                      visualizeKeypointAnimation=False):
     
     markerNames = getOpenPoseMarkerNames()
     
@@ -818,8 +822,8 @@ def synchronizeVideos(CameraDirectories, trialRelativePath, pathPoseDetector,
         ppPklPath = os.path.join(pathOutputPkl, trialPrefix+'_rotated_pp.pkl')
         key2D, confidence = loadPklVideo(
             ppPklPath, videoFullPath, imageBasedTracker=imageBasedTracker,
-            poseDetector=poseDetector)
-        thisVideo = cv2.VideoCapture(videoFullPath[:-4] + '_rotated.avi')
+            poseDetector=poseDetector,confidenceThresholdForBB=0.3)
+        thisVideo = cv2.VideoCapture(videoFullPath.replace('.mov', '_rotated.avi'))
         frameRate = np.round(thisVideo.get(cv2.CAP_PROP_FPS))        
         if key2D.shape[1] == 0 and confidence.shape[1] == 0:
             camsToExclude.append(camName)
@@ -838,6 +842,37 @@ def synchronizeVideos(CameraDirectories, trialRelativePath, pathPoseDetector,
         CamParamDict.pop(camToExclude)
         CameraDirectories.pop(camToExclude)        
     delete_multiple_element(CamParamList_selectedCams, idx_camToExclude)    
+
+    # Creates a web animation for each camera's keypoints. For debugging.
+    if visualizeKeypointAnimation:
+        import plotly.express as px
+        import plotly.io as pio
+        pio.renderers.default = 'browser'
+    
+        for i,data in enumerate(pointList):
+        
+            nPoints,nFrames,_ = data.shape
+            # Reshape the 3D numpy array to 2D, preserving point and frame indices
+            data_reshaped = np.copy(data).reshape(-1, 2)
+    
+            # Create DataFrame
+            df = pd.DataFrame(data_reshaped, columns=['x', 'y'])
+    
+            # Add columns for point number and frame number
+            df['Point'] = np.repeat(np.arange(nPoints), nFrames)
+            df['Frame'] = np.tile(np.arange(nFrames), nPoints)
+    
+            # Reorder columns if needed
+            df = df[['Point', 'Frame', 'x', 'y']]
+               
+            # Create a figure and add an animated scatter plot
+            fig = px.scatter(df,x='x', y='y', title="Cam " + str(i),
+                              animation_frame='Frame',
+                              range_x=[0, 1200], range_y=[1200,0],
+                              color='Point', color_continuous_scale=px.colors.sequential.Viridis)
+    
+            # Show the animation
+            fig.show()
 
     # Synchronize keypoints.
     pointList, confList, nansInOutList,startEndFrameList = synchronizeVideoKeypoints(
@@ -899,9 +934,11 @@ def synchronizeVideoKeypoints(keypointList, confidenceList,
         if np.max(conf) == 0.0:
             badCameras.append(icam)
     idxBadCameras = [badCameras[i]-i for i in range(len(badCameras))]
+    cameras2NotUse = []
     for idxBadCamera in idxBadCameras:
         print('{} kicked out of synchronization'.format(
             c_cameras2Use[idxBadCamera]))
+        cameras2NotUse.append(c_cameras2Use[idxBadCamera])
         keypointList.pop(idxBadCamera)
         confidenceList.pop(idxBadCamera)
         c_CameraParams.pop(idxBadCamera)
@@ -1002,17 +1039,46 @@ def synchronizeVideoKeypoints(keypointList, confidenceList,
     allMarkerList = [p[:,idxStart:idxEnd] for p in allMarkerList]
     confSyncList= [c[:,idxStart:idxEnd] for c in confidenceList]
     
+    # We do this again, since it might have changed after finding the overlap period.
+    keypointList = list(keypointList)
+    confidenceList = list(confidenceList)
+    badCamerasOverlap = []
+    for icam, conf in enumerate(confSyncList):
+        if np.mean(conf) <= 0.01: # Looser than sum=0 to disregard very few frames with data
+            badCamerasOverlap.append(icam)
+    idxbadCamerasOverlap = [badCamerasOverlap[i]-i for i in range(len(badCamerasOverlap))]
+    for idxbadCameraOverlap in idxbadCamerasOverlap:
+        print('{} kicked out of synchronization - after overlap check'.format(
+            c_cameras2Use[idxbadCameraOverlap]))
+        cameras2NotUse.append(c_cameras2Use[idxbadCameraOverlap])
+        keypointList.pop(idxbadCameraOverlap)
+        confidenceList.pop(idxbadCameraOverlap)
+        c_CameraParams.pop(idxbadCameraOverlap)
+        c_cameras2Use.pop(idxbadCameraOverlap)
+        c_CameraDirectories.pop(idxbadCameraOverlap)
+        
+        vertVelList.pop(idxbadCameraOverlap)
+        mkrSpeedList.pop(idxbadCameraOverlap)
+        handPunchVertPositionList.pop(idxbadCameraOverlap)
+        allMarkerList.pop(idxbadCameraOverlap)
+        confSyncList.pop(idxbadCameraOverlap)        
+    nCams = len(keypointList)
+    
     # Detect whether it is a gait trial, which determines what sync algorithm
     # to use. Input right and left ankle marker speeds. Gait should be
     # detected for all cameras (all but one camera is > 2 cameras) for the
     # trial to be considered a gait trial.
+    try:
+        isGait = detectGaitAllVideos(mkrSpeedList,allMarkerList,confSyncList,markers4Ankles,sampleFreq)
+    except:
+        isGait = False
+        print('Detect gait activity algorithm failed.')
     
     # Detect activity, which determines sync function that gets used
-    
     isHandPunch,handForPunch = detectHandPunchAllVideos(handPunchVertPositionList,sampleFreq)
     if isHandPunch:
         syncActivity = 'handPunch'
-    elif detectGaitAllVideos(mkrSpeedList,allMarkerList,confSyncList,markers4Ankles,sampleFreq):
+    elif isGait:
         syncActivity = 'gait'
     else:
         syncActivity = 'general'
@@ -1021,7 +1087,7 @@ def synchronizeVideoKeypoints(keypointList, confidenceList,
     
     
     # Select filtering frequency based on if it is gait
-    if syncActivity == 'gait': 
+    if isGait: 
         filtFreq = filtFreqs['gait']
     else: 
         filtFreq = filtFreqs['default']
@@ -1064,7 +1130,9 @@ def synchronizeVideoKeypoints(keypointList, confidenceList,
                                  'confidence': confidenceSyncListFilt,
                                  'cameras2Use': c_cameras2Use
                                  }
-                corVal,lag = cross_corr(vertVel,vertVelList[0],multCorrGaussianStd=maxShiftSteps/2,visualize=False,dataForReproj=dataForReproj) # gaussian curve gets multipled by correlation plot - helping choose the smallest shift value for periodic motions
+                corVal,lag = cross_corr(vertVel,vertVelList[0],multCorrGaussianStd=maxShiftSteps/2,
+                                        visualize=False,dataForReproj=dataForReproj,
+                                        frameRate=sampleFreq) # gaussian curve gets multipled by correlation plot - helping choose the smallest shift value for periodic motions
             elif syncActivity == 'gait':
                 
                 dataForReproj = {'CamParamList':c_CameraParams,
@@ -1077,7 +1145,8 @@ def synchronizeVideoKeypoints(keypointList, confidenceList,
                                             mkrSpeedList[0],
                                             multCorrGaussianStd=maxShiftSteps/2,
                                             dataForReproj=dataForReproj,
-                                            visualize=False)     
+                                            visualize=False,
+                                            frameRate=sampleFreq)    
             elif syncActivity == 'handPunch':
                 corVal,lag = syncHandPunch([handPunchVertPositionList[i] for i in [0,iCam]],
                                            handForPunch,maxShiftSteps=maxShiftSteps)
@@ -1162,11 +1231,12 @@ def synchronizeVideoKeypoints(keypointList, confidenceList,
         
     # We need to add back the cameras that have been kicked out.
     # We just add back zeros, they will be kicked out of the triangulation.
-    for badCamera in badCameras:
-        keypointsSync.insert(badCamera, np.zeros(keypointsSync[0].shape))
-        confidenceSync.insert(badCamera, np.zeros(confidenceSync[0].shape))
-        nansInOutSync.insert(badCamera, np.array([np.nan, np.nan]))
-        startEndFrames.insert(badCamera, None)
+    idxCameras2NotUse = [cameras2Use.index(cam) for cam in cameras2NotUse]
+    for idxCamera2NotUse in idxCameras2NotUse:
+        keypointsSync.insert(idxCamera2NotUse, np.zeros(keypointsSync[0].shape))
+        confidenceSync.insert(idxCamera2NotUse, np.zeros(confidenceSync[0].shape))
+        nansInOutSync.insert(idxCamera2NotUse, np.array([np.nan, np.nan]))
+        startEndFrames.insert(idxCamera2NotUse, None)
  
     return keypointsSync, confidenceSync, nansInOutSync, startEndFrames
 
@@ -1372,7 +1442,7 @@ def getLargestBoundingBox(data, bbox, confThresh=0.6):
     return maxArea, idxMax
 
 #%%
-def keypointsToBoundingBox(data):
+def keypointsToBoundingBox(data,confidenceThreshold=0.3):
     # input: nFrames x 75.
     # output: nFrames x 4 (xTopLeft, yTopLeft, width, height).
     
@@ -1383,8 +1453,12 @@ def keypointsToBoundingBox(data):
     idxToRemove = np.hstack([np.arange(i*3,i*3+3) for i in idxFaceMarkers])
     c_data = np.delete(c_data, idxToRemove, axis=1)    
     
-    c_data[c_data==0] = np.nan
+    # nan the data if below a threshold
+    confData = c_data[:,2::3]<confidenceThreshold
+    confMask = np.repeat(confData, 3, axis=1)
+    c_data[confMask] = np.nan  
     nonNanRows = np.argwhere(np.any(~np.isnan(c_data), axis=1))
+    
     bbox = np.zeros((c_data.shape[0], 4))
     bbox[nonNanRows,0] = np.nanmin(c_data[nonNanRows,0::3], axis=2)
     bbox[nonNanRows,1] = np.nanmin(c_data[nonNanRows,1::3], axis=2)
@@ -1439,13 +1513,20 @@ def findClosestBox(bbox,keyBoxes,imageSize,iPerson=None):
 def trackKeypointBox(videoPath,bbStart,allPeople,allBoxes,dataOut,frameStart = 0 ,
                      frameIncrement = 1, visualize = False, poseDetector='OpenPose',
                      badFramesBeforeStop = 0):
+    
+    # Extract camera name
+    if videoPath.split('InputMedia')[0][-5:-2] == 'Cam': # <= 10 cams
+        camName = videoPath.split('InputMedia')[0][-5:-1]
+    else:
+        camName = videoPath.split('InputMedia')[0][-6:-1]
+
     # Tracks closest keypoint bounding boxes until the box changes too much.
     bboxKey = bbStart # starting bounding box
     frameNum = frameStart
 
     # initiate video capture
     # Read video
-    video = cv2.VideoCapture(videoPath)
+    video = cv2.VideoCapture(videoPath.replace('.mov', '_rotated.avi'))
     nFrames = allBoxes[0].shape[0]
     
     # Read desiredFrames.
@@ -1453,7 +1534,7 @@ def trackKeypointBox(videoPath,bbStart,allPeople,allBoxes,dataOut,frameStart = 0
     ok, frame = video.read()
     if not ok:
         print('Cannot read video file')
-        sys.exit()
+        raise Exception('Cannot read video file')
         
     imageSize = (frame.shape[0],frame.shape[1])
     justStarted = True
@@ -1471,20 +1552,8 @@ def trackKeypointBox(videoPath,bbStart,allPeople,allBoxes,dataOut,frameStart = 0
         # Find person closest to tracked bounding box, and fill their keypoint data
         keyBoxes = [box[frameNum] for box in allBoxes]        
         
-        # For OpenPose: a person is not always referred to by the same index,
-        # so we identify the box that 'contains' the subject of interest. For
-        # mmpose, a person is always referred to by the same index, since
-        # persons are detected first and joints second. Here, we therefore
-        # distinguish between both detection algorithms, and detect the person
-        # for mmpose only for the first frame and then use the same person 
-        # index for the rest of the frames. For OpenPose, we detect the person 
-        # at each frame.
-        if count == 0 or poseDetector == "OpenPose":
-            iPerson, bboxKey_new, samePerson = findClosestBox(bboxKey, keyBoxes,
-                                                          imageSize)
-        else:
-            _, bboxKey_new, samePerson = findClosestBox(bboxKey, keyBoxes, 
-                                                    imageSize, iPerson)
+        iPerson, bboxKey_new, samePerson = findClosestBox(bboxKey, keyBoxes, 
+                                                imageSize)
         
         # We allow badFramesBeforeStop of samePerson = False to account for an
         # errant frame(s) in the pose detector. Once we reach badFramesBeforeStop,
@@ -1494,7 +1563,7 @@ def trackKeypointBox(videoPath,bbStart,allPeople,allBoxes,dataOut,frameStart = 0
             
         if not samePerson and not justStarted:
             if len(badFrames) >= badFramesBeforeStop:
-                print('not same person at ' + str(frameNum - frameIncrement*badFramesBeforeStop))
+                print('{}: not same person at {}'.format(camName, frameNum - frameIncrement*badFramesBeforeStop))
                 # Replace the data from the badFrames with zeros
                 if len(badFrames) > 1:
                     dataOut[badFrames,:] = np.zeros(len(badFrames),dataOut.shape[0])
@@ -1543,15 +1612,14 @@ def trackBoundingBox(videoPath,bbStart,allPeople,allBoxes,dataOut,frameStart = 0
     frameNum = frameStart
     
     # Read video
-    video = cv2.VideoCapture(videoPath)
+    video = cv2.VideoCapture(videoPath.replace('.mov', '_rotated.avi'))
     nFrames = allBoxes[0].shape[0]
 
     # Read desiredFrames.
     video.set(1, frameNum)
     ok, frame = video.read()
     if not ok:
-        print('Cannot read video file')
-        sys.exit()
+        raise Exception('Cannot read video file')
          
     # Initialize tracker with first frame and bounding box
     try:
@@ -2006,7 +2074,7 @@ def clean2Dkeypoints(key2D, confidence, confidenceThreshold=0.5, nCams=2,
     return key2D_out, confidence_out, nans_in_out, confidence_sync_out
 
 # %%
-def cross_corr(y1, y2,multCorrGaussianStd=None,visualize=False, dataForReproj=None):
+def cross_corr(y1, y2,multCorrGaussianStd=None,visualize=False, dataForReproj=None, frameRate=60):
     """Calculates the cross correlation and lags without normalization.
     
     The definition of the discrete cross-correlation is in:
@@ -2074,11 +2142,43 @@ def cross_corr(y1, y2,multCorrGaussianStd=None,visualize=False, dataForReproj=No
         reprojErrorRatio = reprojSort[0]/reprojSort[1]
         if reprojErrorRatio < 0.6 and not False in reprojSuccess: # tunable parameter. Usually around 0.25 for overground walking
             # find idx with minimum reprojection error 
-            lag = lags[np.argmin(reprojError)]
+            lag_corr = lags[np.argmin(reprojError)]
             max_corr = corr[lag+shift]
             
             if multCorrGaussianStd is not None:
                 print('For {}, used reprojection error minimization to sync.'.format(dataForReproj['cameras2Use'][dataForReproj['cams2UseReproj'][1]]))
+                 
+            # Refine with reprojection error minimization
+            # Calculate reprojection error with lags +/- .2 seconds around the selected lag. Select the lag with the lowest reprojection error.
+            # This helps the fact that correlation peak is not always the best lag, esp for front-facing cameras
+
+            # Create a list of lags to test that is +/- .2 seconds around the selected lag based on frameRate
+            numFrames = int(.2*frameRate)
+            lags = np.arange(lag_corr-numFrames,lag_corr+numFrames+1)
+            reprojErrors = np.empty((len(lags),1))
+
+            for iLag,lag in enumerate(lags):            
+                reprojErrors[iLag,0], _ = calcReprojectionErrorForSync(
+                    dataForReproj['CamParamList'], dataForReproj['keypointList'],
+                    lag, dataForReproj['cams2UseReproj'], 
+                    dataForReproj['confidence'], dataForReproj['cameras2Use'])
+                
+            # Select the lag with the lowest reprojection error
+            lag = lags[np.argmin(reprojErrors)]
+
+            # plot the reproj errors against lag and identify which was lag_corr
+            if visualize:
+                plt.figure()
+                plt.plot(lags,reprojErrors)
+                plt.plot(lag_corr,reprojErrors[list(lags).index(lag_corr)],marker='o',color='r')
+                plt.plot(lag,reprojErrors[list(lags).index(lag)],marker='o',color='k')
+                plt.xlabel('lag')
+                plt.ylabel('reprojection error')
+                plt.title('Reprojection error vs lag')
+                plt.legend(['reprojection error','corr lag','refined lag'])
+                plt.show()
+                
+                
             return max_corr, lag
         
     if visualize:
@@ -2102,7 +2202,7 @@ def cross_corr(y1, y2,multCorrGaussianStd=None,visualize=False, dataForReproj=No
 
 
 # %%
-def cross_corr_multiple_timeseries(Y1, Y2,multCorrGaussianStd=None,dataForReproj=None,visualize=False):
+def cross_corr_multiple_timeseries(Y1, Y2,multCorrGaussianStd=None,dataForReproj=None,visualize=False,frameRate=60):
     
     # SHAPE OF Y1,Y2 is nMkrs by nSamples
     """Calculates the cross correlation and lags without normalization.
@@ -2185,11 +2285,42 @@ def cross_corr_multiple_timeseries(Y1, Y2,multCorrGaussianStd=None,dataForReproj
         reprojErrorRatio = reprojSort[0]/reprojSort[1]
         if reprojErrorRatio < 0.6 and not False in reprojSuccess: # tunable parameter. Usually around 0.25 for overground walking
             # find idx with minimum reprojection error 
-            lag = lags[np.argmin(reprojError)]
+            lag_corr = lags[np.argmin(reprojError)]
             max_corr = summedCorr[lag+shift]
             
             if multCorrGaussianStd is not None:
                 print('For {}, used reprojection error minimization to sync.'.format(dataForReproj['cameras2Use'][dataForReproj['cams2UseReproj'][1]]))
+            
+            # Refine with reprojection error minimization
+            # Calculate reprojection error with lags +/- .2 seconds around the selected lag. Select the lag with the lowest reprojection error.
+            # This helps the fact that correlation peak is not always the best lag, esp for front-facing cameras
+
+            # Create a list of lags to test that is +/- .2 seconds around the selected lag based on frameRate
+            numFrames = int(.2*frameRate)
+            lags = np.arange(lag_corr-numFrames,lag_corr+numFrames+1)
+            reprojErrors = np.empty((len(lags),1))
+
+            for iLag,lag in enumerate(lags):            
+                reprojErrors[iLag,0], _ = calcReprojectionErrorForSync(
+                    dataForReproj['CamParamList'], dataForReproj['keypointList'],
+                    lag, dataForReproj['cams2UseReproj'], 
+                    dataForReproj['confidence'], dataForReproj['cameras2Use'])
+                
+            # Select the lag with the lowest reprojection error
+            lag = lags[np.argmin(reprojErrors)]
+
+            # plot the reproj errors against lag and identify which was lag_corr
+            if visualize:
+                plt.figure()
+                plt.plot(lags,reprojErrors)
+                plt.plot(lag_corr,reprojErrors[list(lags).index(lag_corr)],marker='o',color='r')
+                plt.plot(lag,reprojErrors[list(lags).index(lag)],marker='o',color='k')
+                plt.xlabel('lag')
+                plt.ylabel('reprojection error')
+                plt.title('Reprojection error vs lag')
+                plt.legend(['reprojection error','corr lag','refined lag'])
+                plt.show()
+
             return max_corr, lag
         
     # Multiply correlation curve by gaussian (prioritizing lag solution closest to 0)
@@ -2385,7 +2516,8 @@ def triangulateMultiviewVideo(CameraParamDict,keypointDict,imageScaleFactor=1,
                               cams2Use = ['all'],confidenceDict={},trimTrial=True,
                               spline3dZeros = False, splineMaxFrames=5, nansInOut=[],
                               CameraDirectories = None, trialName = None,
-                              startEndFrames=None, trialID=''):
+                              startEndFrames=None, trialID='',
+                              outputMediaFolder=None):
     # cams2Use is a list of cameras that you want to use in triangulation. 
     # if first entry of list is ['all'], will use all
     # otherwise, ['Cam0','Cam2']
@@ -2477,12 +2609,19 @@ def triangulateMultiviewVideo(CameraParamDict,keypointDict,imageScaleFactor=1,
         print('Writing synchronized videos')
         outputVideoDir = os.path.abspath(os.path.join(
                         list(CameraDirectories.values())[0],'../../','VisualizerVideos',trialName))
+        # Check if the directory already exists
+        if os.path.exists(outputVideoDir):
+            # If it exists, delete it and its contents
+            shutil.rmtree(outputVideoDir)
         os.makedirs(outputVideoDir,exist_ok=True)
         for iCam,camName in enumerate(keypointDict):
                         
             nFramesToWrite = endInd-startInd
-    
-            inputPaths = glob.glob(os.path.join(CameraDirectories[camName],'OutputMedia*',trialName,trialID + '*'))
+            
+            if outputMediaFolder is None:
+                outputMediaFolder = 'OutputMedia*'
+                
+            inputPaths = glob.glob(os.path.join(CameraDirectories[camName],outputMediaFolder,trialName,trialID + '*'))
             if len(inputPaths) > 0:
                 inputPath = inputPaths[0]
             else:
@@ -2491,7 +2630,7 @@ def triangulateMultiviewVideo(CameraParamDict,keypointDict,imageScaleFactor=1,
             
             # get frame rate and assume all the same for sync'd videos
             if iCam==0: 
-                thisVideo = cv2.VideoCapture(inputPath)
+                thisVideo = cv2.VideoCapture(inputPath.replace('.mov', '_rotated.avi'))
                 frameRate = np.round(thisVideo.get(cv2.CAP_PROP_FPS))
                 thisVideo.release()
             
@@ -2811,7 +2950,8 @@ def findOverlap(confidenceList, markers4VertVel):
     return overlapInds_clean, minConfLength
 
 #%%
-def loadPklVideo(pklPath, videoFullPath, imageBasedTracker=False, poseDetector='OpenPose'):
+def loadPklVideo(pklPath, videoFullPath, imageBasedTracker=False, poseDetector='OpenPose',
+                 confidenceThresholdForBB=0.3, visualizeKeypointAnimation=False):
     
     open_file = open(pklPath, "rb")
     frames = pickle.load(open_file)
@@ -2842,12 +2982,47 @@ def loadPklVideo(pklPath, videoFullPath, imageBasedTracker=False, poseDetector='
                 anotherPerson = True 
         
         allPeople.append(res.copy())
-        iPerson +=1        
+        iPerson +=1     
+        
+    # Creates a browser animation of the data in each person detected. This
+    # may not be continuous yet. That happens later with person tracking.
+    if visualizeKeypointAnimation:
+        import plotly.express as px
+        import plotly.io as pio
+        pio.renderers.default = 'browser'
+    
+        for i,data in enumerate(allPeople):
+            
+            # Remove the selected columns from 'data'
+            data = np.delete(data, np.s_[2::3], axis=1)        
+            data = data.reshape(nFrames, 25, 2).transpose(1, 0, 2)
+        
+            nPoints,nFrames,_ = data.shape
+            # Reshape the 3D numpy array to 2D, preserving point and frame indices
+            data_reshaped = np.copy(data).reshape(-1, 2)
+    
+            # Create DataFrame
+            df = pd.DataFrame(data_reshaped, columns=['x', 'y'])
+    
+            # Add columns for point number and frame number
+            df['Point'] = np.repeat(np.arange(nPoints), nFrames)
+            df['Frame'] = np.tile(np.arange(nFrames), nPoints)
+    
+            # Reorder columns if needed
+            df = df[['Point', 'Frame', 'x', 'y']]
+    
+            # Create a figure and add an animated scatter plot
+            fig = px.scatter(df,x='x', y='y', title=videoFullPath + ' Box ' + str(i),
+                              animation_frame='Frame',
+                              range_x=[0, 1200], range_y=[1200,0])
+    
+            # Show the animation
+            fig.show()   
  
     # Track People, or if only one person, skip tracking
     if len(allPeople) >1: 
         # Select the largest keypoint-based bounding box as the subject of interest
-        bbFromKeypoints = [keypointsToBoundingBox(data) for data in allPeople]
+        bbFromKeypoints = [keypointsToBoundingBox(data,confidenceThreshold=confidenceThresholdForBB) for data in allPeople]
         maxArea, maxIdx = zip(*[getLargestBoundingBox(data,bbox) for data,bbox in zip(allPeople,bbFromKeypoints)]) # may want to find largest bounding box size in future instead of height
         
         # Check if a person has been detected, ie maxArea >= 0.0. If not, set
