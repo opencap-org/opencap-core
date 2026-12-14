@@ -368,15 +368,27 @@ def updateVideoFileInAPI(video, video_path):
 
     raise last_error
 
+def _download_video_payload(video, dest_path):
+    if video.get("video"):
+        download_file(video["video"], dest_path)
+    elif video.get("video_chunk_urls"):
+        from chunk_merger import download_and_merge_chunked_video
+        download_and_merge_chunked_video(
+            video["video_chunk_urls"],
+            dest_path,
+            download_fn=download_file,
+        )
+
+
 def downloadVideoFile(video, video_path, trial_id, use_lidar_intrinsics=False):
-    if not hasLidarData(video):
+    if not hasLidarData(video) and not video.get("video_chunk_urls"):
         download_file(video["video"], video_path)
         return
 
     zip_path = os.path.splitext(video_path)[0] + '.zip'
     extract_dir = os.path.splitext(zip_path)[0]
 
-    download_file(video["video"], zip_path)
+    _download_video_payload(video, zip_path)
 
     if not zipfile.is_zipfile(zip_path):
         if os.path.exists(video_path):
@@ -591,7 +603,7 @@ def downloadVideosFromServer(session_id,trial_id, isDocker=True,
                 os.makedirs(videoDir, exist_ok=True)
                 video_path = os.path.join(videoDir, trial_id + ".mov")
                 if not os.path.exists(video_path):
-                    if video['video'] :
+                    if video.get('video') or video.get('video_chunk_urls'):
                         downloadVideoFile(video, video_path, trial_id,
                                           use_lidar_intrinsics=isCalibration)
                 elif (isCalibration and hasLidarData(video) and
