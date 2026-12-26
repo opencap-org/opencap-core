@@ -12,7 +12,7 @@ COMPOSE_PROJECT_NAME="opencap_${INSTANCE_ID}"
 echo "Stopping and removing containers for INSTANCE_ID=${INSTANCE_ID}..."
 
 # Stop and remove containers associated with the project
-docker-compose \
+docker compose \
   --project-name $COMPOSE_PROJECT_NAME \
   down
 
