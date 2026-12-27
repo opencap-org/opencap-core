@@ -11,8 +11,9 @@ import numpy as np
 thisDir = os.path.dirname(os.path.realpath(__file__))
 repoDir = os.path.abspath(os.path.join(thisDir,'../'))
 sys.path.append(repoDir)
-from utils import loadCameraParameters
-from utilsSync import synchronizeVideos, detectHandPunchAllVideos, syncHandPunch, syncHandPunch_v2
+from utils import loadCameraParameters, getOpenPoseMarkerNames
+from utilsSync import (synchronizeVideos, synchronizeVideoKeypoints,
+                       detectHandPunchAllVideos, syncHandPunch, syncHandPunch_v2)
 
 import defaults
 
@@ -708,3 +709,43 @@ class TestSyncVer:
         ).parameters['syncVer'].default
 
         assert default_sync_ver == defaults.DEFAULT_SYNC_VER
+
+class TestNoOverlap:
+
+    @pytest.mark.parametrize(
+        "visible_frames",
+        [
+            [(0, 90), (110, 200)],
+            [(0, 60), (70, 130), (140, 200)],
+        ],
+        ids=['2-cameras', '3-cameras']
+    )
+    def test_no_overlap_raises_clear_error(self, visible_frames):
+        """Verify the error if no two cameras see the participant at the same time"""
+        num_markers = len(getOpenPoseMarkerNames())
+        num_frames = 200
+        cameras = [f'Cam{i}' for i in range(len(visible_frames))]
+
+        keypointList = []
+        confidenceList = []
+        for start, end in visible_frames:
+            confidence = np.zeros((num_markers, num_frames))
+            confidence[:, start:end] = 0.9
+            confidenceList.append(confidence)
+            keypointList.append(np.ones((num_markers, num_frames, 2)) * 100.0)
+
+        with pytest.raises(Exception, match='at least two cameras') as excinfo:
+            synchronizeVideoKeypoints(
+                keypointList,
+                confidenceList,
+                confidenceThreshold=0.4,
+                filtFreqs={'gait': 12, 'default': 30},
+                sampleFreq=60,
+                CameraParams=[None] * len(cameras),
+                cameras2Use=cameras,
+                CameraDirectories={cam: cam for cam in cameras},
+                trialName='no-overlap',
+            )
+
+        # main() only shows the message to the user if there are two arguments
+        assert len(excinfo.value.args) == 2
