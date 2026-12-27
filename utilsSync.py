@@ -277,17 +277,10 @@ def synchronizeVideoKeypoints(keypointList, confidenceList,
                 overlapInds_clean = overlapInds_clean_comb
         c_nCams -= 1
         
-    # If no overlap found, return 0s.
+    # If no overlap found, the videos cannot be synchronized.
     if not np.any(overlapInds_clean):
-        keypointsSync = []
-        confidenceSync = []
-        nansInOutSync = []
-        for i in range(len(cameras2Use)):
-            keypointsSync.insert(i, np.zeros((keypointList[0].shape[0], 10,
-                                              keypointList[0].shape[2])))
-            confidenceSync.insert(i, np.zeros((keypointList[0].shape[0], 10)))
-            nansInOutSync.insert(i, np.array([np.nan, np.nan]))     
-        return keypointsSync, confidenceSync, nansInOutSync
+        exception = "Video synchronization failed. No moment was found where at least two cameras clearly see the participant's ankles at the same time. Make sure the participant is fully visible in at least two cameras and try again. Visit https://www.opencap.ai/best-pratices to learn more about data collection and https://www.opencap.ai/troubleshooting for potential causes for a failed trial."
+        raise Exception(exception, exception)
                 
     [idxStart, idxEnd] = [np.min(overlapInds_clean), np.max(overlapInds_clean)]
     idxEnd += 1 # Python indexing system.
